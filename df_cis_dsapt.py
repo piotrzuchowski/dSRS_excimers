@@ -9,6 +9,8 @@ Step 2: (optional) DF CIS matrix elements using theory_combined_DF.
 import numpy as np
 import psi4
 import time
+import os
+import shutil
 
 from helper_SAPT import helper_SAPT, sapt_printer, sapt_timer
 from helper_SAPT_DF import helper_SAPT as helper_SAPT_DF
@@ -28,6 +30,19 @@ from theory_combined_DF import (
     compute_ca_vp2_only_cb as df_ca_vp2_only_cb,
     compute_cb_vp2_only_ca as df_cb_vp2_only_ca,
 )
+from theory_combined import (
+    TheoryInputs as NDFTheoryInputs,
+    TheoryDiagInputs as NDFTheoryDiagInputs,
+    compute_ca_p2_ca as ndf_ca_p2_ca,
+    compute_ca_v_ca as ndf_ca_v_ca,
+    compute_ca_v_p2_ca as ndf_ca_v_p2_ca,
+    compute_ca_p2_cb as ndf_ca_p2_cb,
+    compute_ca_v_cb as ndf_ca_v_cb,
+    compute_ca_v_p2_cb as ndf_ca_v_p2_cb,
+    compute_cb_p2_ca as ndf_cb_p2_ca,
+    compute_cb_v_ca as ndf_cb_v_ca,
+    compute_cb_v_p2_ca as ndf_cb_v_p2_ca,
+)
 
 import theory_combined_DF as tdf
 import df_e1_df as dfe
@@ -35,8 +50,16 @@ import df_e1_df as dfe
 tdf.USE_OPTEINSUM = True
 dfe.USE_OPTEINSUM = True
 
+USE_NON_DF = False
+RUN_V_AA_TEST = False
+RUN_ALL_TERM_TESTS = False
 
 np.set_printoptions(precision=5, linewidth=200, threshold=2000, suppress=True)
+
+BASIS_PRIMARY = "aug-cc-pVDZ"
+BASIS_DF = "aug-cc-pVTZ-RI"
+SCRATCH_DIR = os.environ.get("PSI_SCRATCH", os.path.join(os.getcwd(), "psi4_scratch"))
+DF_INTS_IO = None  # set to "MEMORY" to force in-core if you have enough RAM
 
 WATER_DIMER_GEOM = """
 O   -0.066999140   0.000000000   1.494354740
@@ -62,22 +85,54 @@ symmetry c1
 """
 
 
+ACETONE_DIMER_GEOM = """
+units angstrom
+C 1.405018 0.000205 0.166135
+O 1.967322 0.000021 1.322501
+C 1.506550 -1.293184 -0.619251
+H 2.508365 -1.412169 -1.046902
+H 1.299011 -2.146770 0.022916
+H 0.769559 -1.249774 -1.420412
+C 1.504733 1.294623 -0.617844
+H 2.506131 1.415066 -1.046047
+H 0.767301 1.251235 -1.418604
+H 1.296764 2.147331 0.025379
+--
+C -1.570696 -0.000577 -0.159152
+O -1.459552 -0.001474 -1.362666
+C -1.672024 1.280714 0.630596
+H -0.941988 1.278940 1.440594
+H -1.511307 2.133583 -0.023053
+H -2.664125 1.349775 1.081819
+C -1.670296 -1.280745 0.632661
+H -1.505571 -2.134240 -0.019189
+H -0.942558 -1.275732 1.444716
+H -2.663460 -1.351839 1.081231
+symmetry c1
+"""
+
 def setup_psi4():
     psi4.set_memory("2 GB")
     psi4.core.set_output_file("output.dat", False)
+    os.makedirs(SCRATCH_DIR, exist_ok=True)
+    psi4.core.IOManager.shared_object().set_default_path(SCRATCH_DIR)
     psi4.set_options(
         {
-            "basis": "jun-cc-pVDZ",
+            "basis": BASIS_PRIMARY,
             "e_convergence": 1e-8,
             "d_convergence": 1e-8,
             "scf_type": "pk",
             "reference": "rhf",
+            "df_basis_scf": BASIS_DF,
+            "df_basis_sapt": BASIS_DF,
         }
     )
+    if DF_INTS_IO is not None:
+        psi4.set_options({"df_ints_io": DF_INTS_IO})
 
 
 def build_dimer():
-    mol = psi4.geometry(WATER_DIMER_GEOM)
+    mol = psi4.geometry(ACETONE_DIMER_GEOM)
     mol.reset_point_group("c1")
     mol.update_geometry()
     return mol
@@ -93,6 +148,75 @@ def timed(label, fn, *args):
     val = fn(*args)
     log_step(f"{label} done in {time.time() - t:.2f} s")
     return val
+
+
+def estimate_df_peak_disk_gb(mol, safety_factor=2.0):
+    primary = psi4.core.BasisSet.build(mol, "BASIS", BASIS_PRIMARY)
+    aux = psi4.core.BasisSet.build(mol, "DF_BASIS_SCF", BASIS_DF)
+    nbf = primary.nbf()
+    naux = aux.nbf()
+
+    three_center_bytes = naux * nbf * nbf * 8
+    metric_bytes = naux * naux * 8
+    est_bytes = (three_center_bytes + metric_bytes) * safety_factor
+
+    details = {
+        "nbf": nbf,
+        "naux": naux,
+        "three_center_gb": three_center_bytes / (1024**3),
+        "metric_gb": metric_bytes / (1024**3),
+        "safety_factor": safety_factor,
+    }
+    return est_bytes / (1024**3), details
+
+
+def estimate_non_df_peak_disk_gb(mol, safety_factor=2.0):
+    primary = psi4.core.BasisSet.build(mol, "BASIS", BASIS_PRIMARY)
+    nbf = primary.nbf()
+    eri_bytes = (nbf**4) * 8
+    est_bytes = eri_bytes * safety_factor
+    details = {
+        "nbf": nbf,
+        "eri_gb": eri_bytes / (1024**3),
+        "safety_factor": safety_factor,
+    }
+    return est_bytes / (1024**3), details
+
+
+def check_disk_budget(mol, limit_gb=10.0):
+    try:
+        usage = shutil.disk_usage(SCRATCH_DIR)
+        free_gb = usage.free / (1024**3)
+    except FileNotFoundError:
+        usage = shutil.disk_usage(os.path.dirname(SCRATCH_DIR))
+        free_gb = usage.free / (1024**3)
+
+    if USE_NON_DF:
+        est_gb, details = estimate_non_df_peak_disk_gb(mol)
+        log_step(
+            "Estimated non-DF peak disk: "
+            f"{est_gb:.2f} GB (nbf={details['nbf']}, safety x{details['safety_factor']})"
+        )
+    else:
+        est_gb, details = estimate_df_peak_disk_gb(mol)
+        log_step(
+            "Estimated DF peak disk: "
+            f"{est_gb:.2f} GB (nbf={details['nbf']}, naux={details['naux']}, "
+            f"3c={details['three_center_gb']:.2f} GB, "
+            f"metric={details['metric_gb']:.2f} GB, safety x{details['safety_factor']})"
+        )
+
+    log_step(f"Scratch path: {SCRATCH_DIR}")
+    log_step(f"Free space on scratch volume: {free_gb:.2f} GB")
+
+    if est_gb > limit_gb:
+        raise SystemExit(
+            f"Estimated peak disk {est_gb:.2f} GB exceeds limit {limit_gb:.2f} GB. Stopping."
+        )
+    if est_gb > free_gb:
+        raise SystemExit(
+            f"Estimated peak disk {est_gb:.2f} GB exceeds free space {free_gb:.2f} GB on scratch. Stopping."
+        )
 
 
 def _to_numpy(obj):
@@ -218,6 +342,88 @@ def build_df_inputs_from_sapt(sapt_df, c_A_ar, c_B_sb):
     return df_inputs, df_diag_inputs
 
 
+def build_non_df_diag_inputs(sapt, c_A_ar, c_B_sb):
+    return NDFTheoryDiagInputs(
+        c_A_ar=c_A_ar,
+        c_A_ra=c_A_ar.T,
+        c_B_sb=c_B_sb,
+        c_B_bs=c_B_sb.T,
+        s_ab=sapt.s("ab"),
+        s_ba=sapt.s("ba"),
+        s_as=sapt.s("as"),
+        s_sa=sapt.s("sa"),
+        s_br=sapt.s("br"),
+        s_rb=sapt.s("rb"),
+        s_sr=sapt.s("sr"),
+        s_rs=sapt.s("rs"),
+        v_abab=sapt.v("abab"),
+        v_abas=sapt.v("abas"),
+        v_abrb=sapt.v("abrb"),
+        v_abrs=sapt.v("abrs"),
+        v_rbab=sapt.v("rbab"),
+        v_rbas=sapt.v("rbas"),
+        v_rbrb=sapt.v("rbrb"),
+        v_rbrs=sapt.v("rbrs"),
+        v_asab=sapt.v("asab"),
+        v_asas=sapt.v("asas"),
+        v_asrb=sapt.v("asrb"),
+        v_asrs=sapt.v("asrs"),
+        vA_bb=sapt.potential("bb", "A"),
+        vA_bs=sapt.potential("bs", "A"),
+        vA_sb=sapt.potential("sb", "A"),
+        vA_ss=sapt.potential("ss", "A"),
+        vB_aa=sapt.potential("aa", "B"),
+        vB_ar=sapt.potential("ar", "B"),
+        vB_ra=sapt.potential("ra", "B"),
+        vB_rr=sapt.potential("rr", "B"),
+        V_0_=sapt.nuc_rep,
+    )
+
+
+def build_non_df_inputs(sapt, c_A_ar, c_B_sb):
+    return NDFTheoryInputs(
+        c_A_ar=c_A_ar,
+        c_A_ra=c_A_ar.T,
+        c_B_sb=c_B_sb,
+        c_B_bs=c_B_sb.T,
+        s_ba=sapt.s("ba"),
+        s_rs=sapt.s("rs"),
+        s_as=sapt.s("as"),
+        s_rb=sapt.s("rb"),
+        s_ab=sapt.s("ab"),
+        s_sa=sapt.s("sa"),
+        s_sr=sapt.s("sr"),
+        s_br=sapt.s("br"),
+        v_rbas=sapt.v("rbas"),
+        v_abab=sapt.v("abab"),
+        v_rbab=sapt.v("rbab"),
+        v_abas=sapt.v("abas"),
+        v_rbrb=sapt.v("rbrb"),
+        v_rbrs=sapt.v("rbrs"),
+        v_asab=sapt.v("asab"),
+        v_asas=sapt.v("asas"),
+        v_asrb=sapt.v("asrb"),
+        v_asrs=sapt.v("asrs"),
+        v_abrb=sapt.v("abrb"),
+        vA_bb=sapt.potential("bb", "A"),
+        vA_bs=sapt.potential("bs", "A"),
+        vA_sb=sapt.potential("sb", "A"),
+        vA_ss=sapt.potential("ss", "A"),
+        vB_aa=sapt.potential("aa", "B"),
+        vB_ra=sapt.potential("ra", "B"),
+        vB_ar=sapt.potential("ar", "B"),
+        vB_rr=sapt.potential("rr", "B"),
+        V_0_=sapt.nuc_rep,
+    )
+
+
+def compare_term(label, ndf_val, df_val):
+    diff = df_val - ndf_val
+    rel = diff / ndf_val if ndf_val != 0 else np.nan
+    print(f"{label:12s} nDF = {ndf_val:+.10f} Eh   DF = {df_val:+.10f} Eh")
+    print(f"{'':12s} diff = {diff:+.10f} Eh   rel = {rel:+.6e}")
+
+
 def compute_ground_e1(sapt):
     # Electrostatics (Elst10)
     elst_timer = sapt_timer("elst10")
@@ -257,22 +463,29 @@ def main():
     log_step("Psi4 setup complete")
     dimer = build_dimer()
     log_step("Dimer built")
+    check_disk_budget(dimer, limit_gb=10.0)
 
-    log_step("Initializing helper_SAPT (non-DF)")
-    sapt = helper_SAPT(dimer, memory=8, reference="RHF")
+    if USE_NON_DF:
+        log_step("Initializing helper_SAPT (non-DF)")
+        sapt = helper_SAPT(dimer, memory=8, reference="RHF")
+    else:
+        sapt = None
     log_step("Initializing helper_SAPT_DF (DF)")
     sapt_df = helper_SAPT_DF(dimer, memory=8, reference="RHF")
     log_step("SAPT helpers initialized")
 
-    log_step("Computing ground-state E1 (Elst10 + Exch10)")
-    elst10, exch10 = compute_ground_e1(sapt)
-    log_step("Ground-state E1 computed")
+    if USE_NON_DF:
+        log_step("Computing ground-state E1 (Elst10 + Exch10)")
+        elst10, exch10 = compute_ground_e1(sapt)
+        log_step("Ground-state E1 computed")
 
-    print("\nGround-state E1 (SAPT0 components)")
-    print("-" * 70)
-    sapt_printer("Elst10", elst10)
-    sapt_printer("Exch10 (S^2)", exch10)
-    sapt_printer("E1 total", elst10 + exch10)
+        print("\nGround-state E1 (SAPT0 components)")
+        print("-" * 70)
+        sapt_printer("Elst10", elst10)
+        sapt_printer("Exch10 (S^2)", exch10)
+        sapt_printer("E1 total", elst10 + exch10)
+    else:
+        log_step("Skipping non-DF helper_SAPT and ground-state E1")
 
     # Optional DF diagnostics (not a full Exch10 replacement).
     log_step("Building DF tensors for diagnostics")
@@ -316,6 +529,42 @@ def main():
     S_AA = 1.0 + timed("S_AA = 1 + <CA|P2|CA>", df_ca_p2_ca, df_diag_inputs)
     V_AA = timed("V_AA = <CA|V|CA>", df_ca_v_ca, df_diag_inputs)
     VP2_AA = timed("VP2_AA = <CA|VP2|CA>", df_ca_v_p2_ca, df_diag_inputs)
+
+    if USE_NON_DF and (RUN_V_AA_TEST or RUN_ALL_TERM_TESTS):
+        log_step("Building non-DF inputs for term tests")
+        ndf_inputs = build_non_df_inputs(sapt, c_A_ar, c_B_sb)
+        ndf_diag_inputs = build_non_df_diag_inputs(sapt, c_A_ar, c_B_sb)
+
+        print("\nNon-DF vs DF term comparisons")
+        print("-" * 70)
+
+        v_aa_ndf = timed("V_AA (non-DF)", ndf_ca_v_ca, ndf_diag_inputs)
+        compare_term("V_AA", v_aa_ndf, V_AA)
+
+        if RUN_ALL_TERM_TESTS:
+            s_aa_ndf = 1.0 + timed("S_AA (non-DF)", ndf_ca_p2_ca, ndf_diag_inputs)
+            compare_term("S_AA", s_aa_ndf, S_AA)
+
+            vp2_aa_ndf = timed("VP2_AA (non-DF)", ndf_ca_v_p2_ca, ndf_diag_inputs)
+            compare_term("VP2_AA", vp2_aa_ndf, VP2_AA)
+
+            s_ab_ndf = timed("S_AB (non-DF)", ndf_ca_p2_cb, ndf_inputs)
+            compare_term("S_AB", s_ab_ndf, S_AB)
+
+            v_ab_ndf = timed("V_AB (non-DF)", ndf_ca_v_cb, ndf_inputs)
+            compare_term("V_AB", v_ab_ndf, V_AB)
+
+            vp2_ab_ndf = timed("VP2_AB (non-DF)", ndf_ca_v_p2_cb, ndf_inputs) - v_ab_ndf
+            compare_term("VP2_AB", vp2_ab_ndf, VP2_AB)
+
+            s_ba_ndf = timed("S_BA (non-DF)", ndf_cb_p2_ca, ndf_inputs)
+            compare_term("S_BA", s_ba_ndf, S_BA)
+
+            v_ba_ndf = timed("V_BA (non-DF)", ndf_cb_v_ca, ndf_inputs)
+            compare_term("V_BA", v_ba_ndf, V_BA)
+
+            vp2_ba_ndf = timed("VP2_BA (non-DF)", ndf_cb_v_p2_ca, ndf_inputs) - v_ba_ndf
+            compare_term("VP2_BA", vp2_ba_ndf, VP2_BA)
 
     print("\nDF CIS blocks (heuristic Q mapping):")
     print("-" * 70)
