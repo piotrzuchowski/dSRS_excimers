@@ -86,9 +86,9 @@ O    0.00000000   0.00000000   0.00000000
 H    1.80800000   0.00000000   0.00000000
 H   -0.46410000   0.00000000  -1.74830000
 --
-O    0.00000000  5.00000000   0.00000000
-H    1.80800000  5.00000000   0.00000000
-H   -0.46410000  5.00000000  -1.74830000
+O    0.00000000  7.00000000   0.00000000
+H    1.80800000  7.00000000   0.00000000
+H   -0.46410000  7.00000000  -1.74830000
 symmetry c1
 """
 
@@ -117,6 +117,35 @@ H -0.942558 -1.275732 1.444716
 H -2.663460 -1.351839 1.081231
 symmetry c1
 """
+#  minimum and minimum + 1.0 displacement along Z  
+HCHO_DIMER_GEOM = """
+C          0.00000000       0.60123980      -1.35383976
+O          0.00000000      -0.59301814      -1.55209021
+H          0.93542250       1.17427624      -1.26515132
+H         -0.93542250       1.17427624      -1.26515132
+--
+0 1
+C          0.00000000      -0.60200476       1.55228866
+O          0.00000000       0.59238638       1.35511328
+H          0.00000000      -1.00937982       2.57524635
+H          0.00000000      -1.32002906       0.71694997
+units angstrom
+symmetry c1
+"""
+HCHO_DIMER_GEOM_plus1="""
+C          0.00000000       0.60123980      -1.35383976
+O          0.00000000      -0.59301814      -1.55209021
+H          0.93542250       1.17427624      -1.26515132
+H         -0.93542250       1.17427624      -1.26515132
+--
+0 1
+C          0.00000000      -0.60200476       2.55228866
+O          0.00000000       0.59238638       2.35511328
+H          0.00000000      -1.00937982       3.57524635
+H          0.00000000      -1.32002906       1.71694997
+units angstrom
+symmetry c1
+"""
 
 
 def setup_psi4():
@@ -134,7 +163,7 @@ def setup_psi4():
 
 def build_dimer(geom=None):
     # mol = psi4.geometry(geom or WATER_DIMER_GEOM)
-    mol = psi4.geometry(ACETONE_DIMER_GEOM)
+    mol = psi4.geometry(HCHO_DIMER_GEOM_plus1)
     mol.reset_point_group("c1")
     mol.update_geometry()
     return mol
@@ -399,13 +428,13 @@ def main():
     c_B_sb *= norm_factor
 
     # Quick sanity: Frobenius norms of CIS coefficient blocks
-    norm_cA = np.linalg.norm(c_A_ar)
-    norm_cB = np.linalg.norm(c_B_sb)
-    print("\nCIS coefficient norms (Frobenius):")
-    print(f"  ||c_A|| = {norm_cA:.8f}")
-    print(f"  ||c_B|| = {norm_cB:.8f}")
+    # norm_cA = np.linalg.norm(c_A_ar)
+    # norm_cB = np.linalg.norm(c_B_sb)
+    # print("\nCIS coefficient norms (Frobenius):")
+    # print(f"  ||c_A|| = {norm_cA:.8f}")
+    # print(f"  ||c_B|| = {norm_cB:.8f}")
 
-    sapt = helper_SAPT(dimer, memory=8)
+    sapt = helper_SAPT(dimer, memory=12)
 
     # Ground-state E1 (non-DF)
     elst10, exch10 = compute_ground_e1(sapt)
