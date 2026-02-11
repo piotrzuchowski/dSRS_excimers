@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+import inspect
+import time
 
 import numpy as np
 
@@ -8,14 +10,53 @@ except Exception:
     oe = None
 
 # Optional opt_einsum acceleration (off by default).
-USE_OPTEINSUM = False
+USE_OPTEINSUM = True 
 EINSUM_OPTIMIZE = "greedy"
+TRACE_EINSUM = False
+TRACE_EINSUM_MIN_MS = 0.0
+TRACE_EINSUM_SHOW_EXPR = True
+_TRACE_EINSUM_COUNTER = 0
 
 
 def einsum(expr, *args):
-    if USE_OPTEINSUM and oe is not None:
-        return oe.contract(expr, *args, optimize=EINSUM_OPTIMIZE)
-    return np.einsum(expr, *args)
+    use_opt = USE_OPTEINSUM and oe is not None
+
+    if not TRACE_EINSUM:
+        if use_opt:
+            return oe.contract(expr, *args, optimize=EINSUM_OPTIMIZE)
+        return np.einsum(expr, *args)
+
+    t0 = time.perf_counter()
+    if use_opt:
+        out = oe.contract(expr, *args, optimize=EINSUM_OPTIMIZE)
+        backend = "opt_einsum"
+    else:
+        out = np.einsum(expr, *args)
+        backend = "np.einsum"
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+
+    if dt_ms >= TRACE_EINSUM_MIN_MS:
+        global _TRACE_EINSUM_COUNTER
+        _TRACE_EINSUM_COUNTER += 1
+        frame = inspect.currentframe()
+        caller = "unknown"
+        if frame is not None and frame.f_back is not None:
+            caller = frame.f_back.f_code.co_name
+        del frame
+        if TRACE_EINSUM_SHOW_EXPR:
+            print(
+                f"[theory_combined] #{_TRACE_EINSUM_COUNTER:05d} "
+                f"{caller}: {backend}('{expr}') {dt_ms:.1f} ms",
+                flush=True,
+            )
+        else:
+            print(
+                f"[theory_combined] #{_TRACE_EINSUM_COUNTER:05d} "
+                f"{caller}: {backend} {dt_ms:.1f} ms",
+                flush=True,
+            )
+
+    return out
 
 
 @dataclass(frozen=True)
@@ -43,6 +84,7 @@ class TheoryInputs:
     v_asrb: np.ndarray
     v_asrs: np.ndarray
     v_abrb: np.ndarray
+    v_abrs: np.ndarray
     vA_bb: np.ndarray
     vA_bs: np.ndarray
     vA_sb: np.ndarray

@@ -45,6 +45,7 @@ from theory_combined import (
 )
 
 import theory_combined_DF as tdf
+import theory_combined as tndf
 import df_e1_df as dfe
 
 tdf.USE_OPTEINSUM = True
@@ -53,6 +54,17 @@ dfe.USE_OPTEINSUM = True
 USE_NON_DF = False
 RUN_V_AA_TEST = False
 RUN_ALL_TERM_TESTS = False
+# Debug/progress toggles for long tensor contractions.
+TRACE_CONTRACTIONS = False
+TRACE_CONTRACTIONS_MIN_MS = 250.0
+TRACE_CONTRACTIONS_SHOW_EXPR = False
+
+tdf.TRACE_EINSUM = TRACE_CONTRACTIONS
+tdf.TRACE_EINSUM_MIN_MS = TRACE_CONTRACTIONS_MIN_MS
+tdf.TRACE_EINSUM_SHOW_EXPR = TRACE_CONTRACTIONS_SHOW_EXPR
+tndf.TRACE_EINSUM = TRACE_CONTRACTIONS
+tndf.TRACE_EINSUM_MIN_MS = TRACE_CONTRACTIONS_MIN_MS
+tndf.TRACE_EINSUM_SHOW_EXPR = TRACE_CONTRACTIONS_SHOW_EXPR
 
 np.set_printoptions(precision=5, linewidth=200, threshold=2000, suppress=True)
 
@@ -405,6 +417,7 @@ def build_non_df_inputs(sapt, c_A_ar, c_B_sb):
         v_asrb=sapt.v("asrb"),
         v_asrs=sapt.v("asrs"),
         v_abrb=sapt.v("abrb"),
+        v_abrs=sapt.v("abrs"),
         vA_bb=sapt.potential("bb", "A"),
         vA_bs=sapt.potential("bs", "A"),
         vA_sb=sapt.potential("sb", "A"),

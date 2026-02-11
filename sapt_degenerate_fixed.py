@@ -1,26 +1,27 @@
 #!/usr/bin/env python3
-"""Degenerate SAPT (S2) CIS-coupling prototype.
+"""Degenerate SAPT (S2 + S4) CIS-coupling prototype.
 
 This is a corrected version of `sapt_degenerate.py` with consistent use of
 matrix-element routines from `theory_combined.py`.
 
 Key convention:
-  - functions named `*_v_p2_*` in theory_combined return 
+  - functions named `*_v_p2_*` in theory_combined return
         <... | V (1 + P2) | ...>
     for OFF-diagonal (A<->B) blocks,
     i.e. they already INCLUDE the direct <...|V|...> term.
   - diagonal `*_v_p2_*` return only <...| V P2 | ...> and must be added to
     the separate <...|V|...> diagonal contribution.
+  - `*_v_p4_*` terms are VP4-only and are always added explicitly.
 
-Hence, off-diagonal H_AB/H_BA must be built from *_v_p2_* alone (or,
-equivalently, add V and (VP2-only) where VP2-only is defined as
-`*_v_p2_* - *_v_*`).
+Hence, off-diagonal H_AB/H_BA are assembled as
+V + VP2 + VP4, where VP2 is extracted from `*_v_p2_* - *_v_*`.
 """
 
 import numpy as np
 import psi4
 
 from helper_SAPT import helper_SAPT, sapt_printer, sapt_timer
+import theory_combined as tc
 from theory_combined import (
     TheoryDiagInputs,
     TheoryInputs,
@@ -37,9 +38,35 @@ from theory_combined import (
     compute_cb_v_cb,
     compute_cb_v_p2_cb,
 )
+import theory_combined_P4_adapter as p4_adapter
+from theory_combined_P4_adapter import (
+    compute_ca_p4_cb,
+    compute_ca_p4_ca,
+    compute_ca_v_p4_cb,
+    compute_ca_v_p4_ca,
+    compute_cb_p4_ca,
+    compute_cb_p4_cb,
+    compute_cb_v_p4_ca,
+    compute_cb_v_p4_cb,
+)
 
 
 np.set_printoptions(precision=5, linewidth=200, threshold=2000, suppress=True)
+
+USE_P4_TERMS = True
+# Debug/progress toggles for long tensor contractions.
+TRACE_CONTRACTIONS = True
+TRACE_CONTRACTIONS_MIN_MS = 250.0
+TRACE_CONTRACTIONS_SHOW_EXPR = False
+TRACE_P4_TERMS = True
+TRACE_P4_MIN_MS = 0.0
+
+tc.TRACE_EINSUM = TRACE_CONTRACTIONS
+tc.TRACE_EINSUM_MIN_MS = TRACE_CONTRACTIONS_MIN_MS
+tc.TRACE_EINSUM_SHOW_EXPR = TRACE_CONTRACTIONS_SHOW_EXPR
+p4_adapter.TRACE_P4_TERMS = TRACE_P4_TERMS
+p4_adapter.TRACE_P4_MIN_MS = TRACE_P4_MIN_MS
+p4_adapter.SHOW_P4_PROGRESS = TRACE_P4_TERMS
 
 
 DIMER_GEOM_7 = """
@@ -86,9 +113,9 @@ O    0.00000000   0.00000000   0.00000000
 H    1.80800000   0.00000000   0.00000000
 H   -0.46410000   0.00000000  -1.74830000
 --
-O    0.00000000  7.00000000   0.00000000
-H    1.80800000  7.00000000   0.00000000
-H   -0.46410000  7.00000000  -1.74830000
+O    0.00000000  5.00000000   0.00000000
+H    1.80800000  5.00000000   0.00000000
+H   -0.46410000  5.00000000  -1.74830000
 symmetry c1
 """
 
@@ -153,7 +180,7 @@ def setup_psi4():
     psi4.core.set_output_file("output.dat", False)
     psi4.set_options(
         {
-            "basis": "cc-pVDZ",
+            "basis": "aug-cc-pVDZ",
             "e_convergence": 1e-8,
             "d_convergence": 1e-8,
             "reference": "rhf",
@@ -163,7 +190,7 @@ def setup_psi4():
 
 def build_dimer(geom=None):
     # mol = psi4.geometry(geom or WATER_DIMER_GEOM)
-    mol = psi4.geometry(HCHO_DIMER_GEOM_plus1)
+    mol = psi4.geometry(DIMER_GEOM_7)
     mol.reset_point_group("c1")
     mol.update_geometry()
     return mol
@@ -300,6 +327,7 @@ def build_cis_theory_inputs(sapt, c_A_ar, c_B_sb):
         v_asrb=sapt.v("asrb"),
         v_asrs=sapt.v("asrs"),
         v_abrb=sapt.v("abrb"),
+        v_abrs=sapt.v("abrs"),
         vA_bb=sapt.potential("bb", "A"),
         vA_bs=sapt.potential("bs", "A"),
         vA_sb=sapt.potential("sb", "A"),
@@ -369,6 +397,35 @@ def solve_generalized_eigen_symm(h_mat, s_mat):
         s_inv_h = np.linalg.solve(s_mat, h_mat)
         evals, evecs = np.linalg.eig(s_inv_h)
         return evals, evecs
+
+
+def diagonalize_cis_blocks(H_AA, H_AB, H_BA, H_BB, S_AA, S_AB, S_BA, S_BB):
+    h_mat = np.array([[H_AA, H_AB], [H_BA, H_BB]], dtype=float)
+    s_mat = np.array([[S_AA, S_AB], [S_BA, S_BB]], dtype=float)
+    h_mat = 0.5 * (h_mat + h_mat.T)
+    s_mat = 0.5 * (s_mat + s_mat.T)
+    evals, evecs = solve_generalized_eigen_symm(h_mat, s_mat)
+    return h_mat, s_mat, evals, evecs
+
+
+def print_table(title, headers, rows):
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [len(h) for h in headers]
+    for row in str_rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt_row(row):
+        return " | ".join(cell.rjust(widths[i]) for i, cell in enumerate(row))
+
+    header = fmt_row(headers)
+    sep = "-+-".join("-" * w for w in widths)
+
+    print(f"\n{title}")
+    print(header)
+    print(sep)
+    for row in str_rows:
+        print(fmt_row(row))
 
 
 def compute_ground_e1(sapt):
@@ -455,63 +512,107 @@ def main():
     cis_inputs = build_cis_theory_inputs(sapt, c_A_ar, c_B_sb)
     diag_inputs = build_cis_diag_inputs(sapt, c_A_ar, c_B_sb)
 
-    # Overlaps
-    S_AA = 1.0 + compute_ca_p2_ca(diag_inputs)
-    S_BB = 1.0 + compute_cb_p2_cb(diag_inputs)
-    S_AB = compute_ca_p2_cb(cis_inputs)
-    S_BA = compute_cb_p2_ca(cis_inputs)
+    # Base terms for S^2 model
+    P2_AA = compute_ca_p2_ca(diag_inputs)
+    P2_BB = compute_cb_p2_cb(diag_inputs)
+    P2_AB = compute_ca_p2_cb(cis_inputs)
+    P2_BA = compute_cb_p2_ca(cis_inputs)
 
-    # Hamiltonian blocks
     V_AA = compute_ca_v_ca(diag_inputs)
     VP2_AA = compute_ca_v_p2_ca(diag_inputs)
-    H_AA = V_AA + VP2_AA
 
     V_BB = compute_cb_v_cb(diag_inputs)
     VP2_BB = compute_cb_v_p2_cb(diag_inputs)
-    H_BB = V_BB + VP2_BB
 
-    # Off-diagonal: these theory_combined routines already include <V> + <V P2>
-    H_AB = compute_ca_v_p2_cb(cis_inputs)
-    H_BA = compute_cb_v_p2_ca(cis_inputs)
-
-    # Diagnostics: extract VP2-only if needed
+    # Off-diagonal:
+    #   compute_*_v_p2_* returns V + VP2, so extract VP2-only first.
     V_AB = compute_ca_v_cb(cis_inputs)
     V_BA = compute_cb_v_ca(cis_inputs)
-    VP2_AB = H_AB - V_AB
-    VP2_BA = H_BA - V_BA
+    VP2_AB = compute_ca_v_p2_cb(cis_inputs) - V_AB
+    VP2_BA = compute_cb_v_p2_ca(cis_inputs) - V_BA
 
-    print("\nCIS blocks (microhartree):")
-    print(f"  V_AA        = {V_AA*1e6: .6f}")
-    print(f"  VP2_AA      = {VP2_AA*1e6: .6f}")
-    print(f"  V(1+P2)_AA  = {H_AA*1e6: .6f}")
-    print(f"  V_BB        = {V_BB*1e6: .6f}")
-    print(f"  VP2_BB      = {VP2_BB*1e6: .6f}")
-    print(f"  V(1+P2)_BB  = {H_BB*1e6: .6f}")
-    print(f"  V_AB        = {V_AB*1e6: .6f}")
-    print(f"  VP2_AB      = {VP2_AB*1e6: .6f}")
-    print(f"  V(1+P2)_AB  = {H_AB*1e6: .6f}")
-    print(f"  V_BA        = {V_BA*1e6: .6f}")
-    print(f"  VP2_BA      = {VP2_BA*1e6: .6f}")
-    print(f"  V(1+P2)_BA  = {H_BA*1e6: .6f}")
-    print(f"  S_AB=P2_AB  = {S_AB*1e6: .6f}")
-    print(f"  S_BA=P2_BA  = {S_BA*1e6: .6f}")
+    # S^4 corrections (added on top of S^2 model)
+    if USE_P4_TERMS:
+        P4_AA = compute_ca_p4_ca(diag_inputs)
+        P4_BB = compute_cb_p4_cb(diag_inputs)
+        P4_AB = compute_ca_p4_cb(cis_inputs)
+        P4_BA = compute_cb_p4_ca(cis_inputs)
+        VP4_AA = compute_ca_v_p4_ca(diag_inputs)
+        VP4_BB = compute_cb_v_p4_cb(diag_inputs)
+        VP4_AB = compute_ca_v_p4_cb(cis_inputs)
+        VP4_BA = compute_cb_v_p4_ca(cis_inputs)
+    else:
+        P4_AA = P4_BB = P4_AB = P4_BA = 0.0
+        VP4_AA = VP4_BB = VP4_AB = VP4_BA = 0.0
 
-    h_mat = np.array([[H_AA, H_AB], [H_BA, H_BB]], dtype=float)
-    s_mat = np.array([[S_AA, S_AB], [S_BA, S_BB]], dtype=float)
+    # Step 1: S^2 diagonalization (V + VP2, and 1 + P2)
+    S2_AA = 1.0 + P2_AA
+    S2_BB = 1.0 + P2_BB
+    S2_AB = P2_AB
+    S2_BA = P2_BA
+    H2_AA = V_AA + VP2_AA
+    H2_BB = V_BB + VP2_BB
+    H2_AB = V_AB + VP2_AB
+    H2_BA = V_BA + VP2_BA
 
-    # Symmetrize (real Hermitian target)
-    h_mat = 0.5 * (h_mat + h_mat.T)
-    s_mat = 0.5 * (s_mat + s_mat.T)
+    _, _, evals_s2, _ = diagonalize_cis_blocks(
+        H2_AA, H2_AB, H2_BA, H2_BB, S2_AA, S2_AB, S2_BA, S2_BB
+    )
 
-    evals, evecs = solve_generalized_eigen_symm(h_mat, s_mat)
+    # Step 2: S^4 diagonalization (add P4 and VP4 on top)
+    S4_AA = S2_AA + P4_AA
+    S4_BB = S2_BB + P4_BB
+    S4_AB = S2_AB + P4_AB
+    S4_BA = S2_BA + P4_BA
+    H4_AA = H2_AA + VP4_AA
+    H4_BB = H2_BB + VP4_BB
+    H4_AB = H2_AB + VP4_AB
+    H4_BA = H2_BA + VP4_BA
 
-    print("\nGeneralized EVP: H x = e S x")
-    print("H =\n", h_mat)
-    print("S =\n", s_mat)
-    print("e (Eh) =", evals)
-    print("e (microEh) =", evals * 1e6)
-    print("e difference (microEh) =", (evals[1] - evals[0]) * 1e6)
-    print("x (cols) =\n", evecs)
+    _, _, evals_s4, _ = diagonalize_cis_blocks(
+        H4_AA, H4_AB, H4_BA, H4_BB, S4_AA, S4_AB, S4_BA, S4_BB
+    )
+
+    # Pretty tables (microhartree columns)
+    uh = 1e6
+    h_rows = [
+        ["AA", f"{V_AA*uh:+.6f}", f"{VP2_AA*uh:+.6f}", f"{VP4_AA*uh:+.6f}", f"{H2_AA*uh:+.6f}", f"{H4_AA*uh:+.6f}"],
+        ["BB", f"{V_BB*uh:+.6f}", f"{VP2_BB*uh:+.6f}", f"{VP4_BB*uh:+.6f}", f"{H2_BB*uh:+.6f}", f"{H4_BB*uh:+.6f}"],
+        ["AB", f"{V_AB*uh:+.6f}", f"{VP2_AB*uh:+.6f}", f"{VP4_AB*uh:+.6f}", f"{H2_AB*uh:+.6f}", f"{H4_AB*uh:+.6f}"],
+        ["BA", f"{V_BA*uh:+.6f}", f"{VP2_BA*uh:+.6f}", f"{VP4_BA*uh:+.6f}", f"{H2_BA*uh:+.6f}", f"{H4_BA*uh:+.6f}"],
+    ]
+    print_table(
+        "Hamiltonian Terms (microEh)",
+        ["Block", "V", "VP2", "VP4", "H (S^2)", "H (S^4)"],
+        h_rows,
+    )
+
+    s_rows = [
+        ["AA (S-1)", f"{P2_AA*uh:+.6f}", f"{P4_AA*uh:+.6f}", f"{(S2_AA-1.0)*uh:+.6f}", f"{(S4_AA-1.0)*uh:+.6f}"],
+        ["BB (S-1)", f"{P2_BB*uh:+.6f}", f"{P4_BB*uh:+.6f}", f"{(S2_BB-1.0)*uh:+.6f}", f"{(S4_BB-1.0)*uh:+.6f}"],
+        ["AB (S)", f"{P2_AB*uh:+.6f}", f"{P4_AB*uh:+.6f}", f"{S2_AB*uh:+.6f}", f"{S4_AB*uh:+.6f}"],
+        ["BA (S)", f"{P2_BA*uh:+.6f}", f"{P4_BA*uh:+.6f}", f"{S2_BA*uh:+.6f}", f"{S4_BA*uh:+.6f}"],
+    ]
+    print_table(
+        "Overlap Terms (micro)",
+        ["Block", "P2", "P4", "S (S^2)", "S (S^4)"],
+        s_rows,
+    )
+
+    split_s2 = evals_s2[1] - evals_s2[0]
+    split_s4 = evals_s4[1] - evals_s4[0]
+    e_rows = [
+        ["S^2 only", f"{evals_s2[0]*uh:+.6f}", f"{evals_s2[1]*uh:+.6f}", f"{split_s2*uh:+.6f}"],
+        ["S^4 added", f"{evals_s4[0]*uh:+.6f}", f"{evals_s4[1]*uh:+.6f}", f"{split_s4*uh:+.6f}"],
+        ["S^4 - S^2", f"{(evals_s4[0]-evals_s2[0])*uh:+.6f}", f"{(evals_s4[1]-evals_s2[1])*uh:+.6f}", f"{(split_s4-split_s2)*uh:+.6f}"],
+    ]
+    print_table(
+        "Eigenvalues (microEh)",
+        ["Model", "e1", "e2", "Delta (e2-e1)"],
+        e_rows,
+    )
+
+    print(f"\nEigenvalue splitting change S^4 - S^2: {(split_s4 - split_s2)*uh:+.6f} microEh")
 
     # Supermolecular TDA excitation energies and splitting (dimer)
     sm_keys, sm_energies = run_supermolecular_tda(dimer, nstates=2)
