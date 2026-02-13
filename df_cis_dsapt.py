@@ -20,10 +20,13 @@ from theory_combined_DF import (
     TheoryDiagInputs as DFTheoryDiagInputs,
     compute_ca_p2_cb as df_ca_p2_cb,
     compute_cb_p2_ca as df_cb_p2_ca,
+    compute_cb_p2_cb as df_cb_p2_cb,
     compute_ca_v_cb as df_ca_v_cb,
     compute_cb_v_ca as df_cb_v_ca,
+    compute_cb_v_cb as df_cb_v_cb,
     compute_ca_v_p2_cb as df_ca_v_p2_cb,
     compute_cb_v_p2_ca as df_cb_v_p2_ca,
+    compute_cb_v_p2_cb as df_cb_v_p2_cb,
     compute_ca_p2_ca as df_ca_p2_ca,
     compute_ca_v_ca as df_ca_v_ca,
     compute_ca_v_p2_ca as df_ca_v_p2_ca,
@@ -51,11 +54,11 @@ import df_e1_df as dfe
 tdf.USE_OPTEINSUM = True
 dfe.USE_OPTEINSUM = True
 
-USE_NON_DF = False
-RUN_V_AA_TEST = False
-RUN_ALL_TERM_TESTS = False
+USE_NON_DF = True  
+RUN_V_AA_TEST = True 
+RUN_ALL_TERM_TESTS = True  
 # Debug/progress toggles for long tensor contractions.
-TRACE_CONTRACTIONS = False
+TRACE_CONTRACTIONS = True 
 TRACE_CONTRACTIONS_MIN_MS = 250.0
 TRACE_CONTRACTIONS_SHOW_EXPR = False
 
@@ -81,6 +84,18 @@ H    0.068855100   0.000000000   0.539142770
 O    0.062547750   0.000000000  -1.422632080
 H   -0.406965400  -0.760178410  -1.771744500
 H   -0.406965400   0.760178410  -1.771744500
+symmetry c1
+"""
+
+DIMER_GEOM_7 = """
+units bohr
+O    0.00000000   0.00000000   0.00000000
+H    1.80800000   0.00000000   0.00000000
+H   -0.46410000   0.00000000  -1.74830000
+--
+O    7.00000000   0.00000000   0.00000000
+H    7.95510000  -0.55140000   1.43380000
+H    7.95510000  -0.55140000  -1.43380000
 symmetry c1
 """
 
@@ -124,7 +139,8 @@ symmetry c1
 """
 
 def setup_psi4():
-    psi4.set_memory("2 GB")
+    psi4.set_memory("20 GB")
+    psi4.core.set_num_threads(8)
     psi4.core.set_output_file("output.dat", False)
     os.makedirs(SCRATCH_DIR, exist_ok=True)
     psi4.core.IOManager.shared_object().set_default_path(SCRATCH_DIR)
@@ -144,7 +160,7 @@ def setup_psi4():
 
 
 def build_dimer():
-    mol = psi4.geometry(ACETONE_DIMER_GEOM)
+    mol = psi4.geometry(DIMER_GEOM_7)
     mol.reset_point_group("c1")
     mol.update_geometry()
     return mol
@@ -222,12 +238,12 @@ def check_disk_budget(mol, limit_gb=10.0):
     log_step(f"Free space on scratch volume: {free_gb:.2f} GB")
 
     if est_gb > limit_gb:
-        raise SystemExit(
-            f"Estimated peak disk {est_gb:.2f} GB exceeds limit {limit_gb:.2f} GB. Stopping."
+        log_step(
+            f"WARNING: Estimated peak disk {est_gb:.2f} GB exceeds limit {limit_gb:.2f} GB. Continuing."
         )
     if est_gb > free_gb:
-        raise SystemExit(
-            f"Estimated peak disk {est_gb:.2f} GB exceeds free space {free_gb:.2f} GB on scratch. Stopping."
+        log_step(
+            f"WARNING: Estimated peak disk {est_gb:.2f} GB exceeds free space {free_gb:.2f} GB on scratch. Continuing."
         )
 
 
@@ -253,6 +269,22 @@ def find_td_evec_key(wfn, root=1, lr="RIGHT", spin="ALPHA"):
     if not cand:
         raise KeyError("Could not locate TD eigenvector for requested root.")
     return cand[0]
+
+
+def find_td_energy_key(wfn, root=1):
+    keys = list(wfn.variables().keys())
+    cand = [k for k in keys if "EXCITATION ENERGY" in k.upper() and f"ROOT 0 -> ROOT {root}" in k.upper()]
+    if not cand:
+        raise KeyError("Could not locate TD excitation energy for requested root.")
+    for k in cand:
+        if "TRANSITION" not in k.upper():
+            return k
+    return cand[0]
+
+
+def get_td_excitation_energy(wfn, root=1):
+    key = find_td_energy_key(wfn, root=root)
+    return key, float(wfn.variable(key))
 
 
 def get_cis_amplitudes_from_tda(wfn, root=1, spin="ALPHA"):
@@ -287,6 +319,24 @@ def run_cis_for_monomer(monomer, nstates=5, root=1):
     _, wfn = psi4.energy("td-scf", return_wfn=True, molecule=monomer)
     _, x_vec = get_cis_amplitudes_from_tda(wfn, root=root, spin="ALPHA")
     return x_vec
+
+
+def run_supermolecular_tda(dimer, nstates=2):
+    psi4.set_options(
+        {
+            "tdscf_states": [nstates],
+            "tdscf_tda": True,
+            "tdscf_print": 1,
+        }
+    )
+    _, wfn = psi4.energy("td-scf", return_wfn=True, molecule=dimer)
+    energies = []
+    keys = []
+    for root in range(1, nstates + 1):
+        key, e = get_td_excitation_energy(wfn, root=root)
+        keys.append(key)
+        energies.append(e)
+    return keys, energies
 
 
 def build_df_inputs_from_sapt(sapt_df, c_A_ar, c_B_sb):
@@ -437,6 +487,51 @@ def compare_term(label, ndf_val, df_val):
     print(f"{'':12s} diff = {diff:+.10f} Eh   rel = {rel:+.6e}")
 
 
+def solve_generalized_eigen_symm(h_mat, s_mat):
+    """Solve symmetric generalized EVP: H x = e S x."""
+    try:
+        L = np.linalg.cholesky(s_mat)
+        tmp = np.linalg.solve(L, h_mat)
+        A = np.linalg.solve(L, tmp.T).T
+        evals, y = np.linalg.eigh(A)
+        x = np.linalg.solve(L.T, y)
+        return evals, x
+    except np.linalg.LinAlgError:
+        s_inv_h = np.linalg.solve(s_mat, h_mat)
+        evals, evecs = np.linalg.eig(s_inv_h)
+        idx = np.argsort(evals.real)
+        return evals[idx].real, evecs[:, idx].real
+
+
+def diagonalize_cis_blocks(H_AA, H_AB, H_BA, H_BB, S_AA, S_AB, S_BA, S_BB):
+    h_mat = np.array([[H_AA, H_AB], [H_BA, H_BB]], dtype=float)
+    s_mat = np.array([[S_AA, S_AB], [S_BA, S_BB]], dtype=float)
+    h_mat = 0.5 * (h_mat + h_mat.T)
+    s_mat = 0.5 * (s_mat + s_mat.T)
+    evals, evecs = solve_generalized_eigen_symm(h_mat, s_mat)
+    return h_mat, s_mat, evals, evecs
+
+
+def print_table(title, headers, rows):
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [len(h) for h in headers]
+    for row in str_rows:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], len(cell))
+
+    def fmt_row(row):
+        return " | ".join(cell.rjust(widths[i]) for i, cell in enumerate(row))
+
+    header = fmt_row(headers)
+    sep = "-+-".join("-" * w for w in widths)
+
+    print(f"\n{title}")
+    print(header)
+    print(sep)
+    for row in str_rows:
+        print(fmt_row(row))
+
+
 def compute_ground_e1(sapt):
     # Electrostatics (Elst10)
     elst_timer = sapt_timer("elst10")
@@ -524,6 +619,11 @@ def main():
     c_A_ar = x_a
     c_B_sb = x_b.T
 
+    # Keep CIS normalization consistent with sapt_degenerate_fixed.
+    norm_factor = 1.0 / np.sqrt(2.0)
+    c_A_ar *= norm_factor
+    c_B_sb *= norm_factor
+
     log_step("Building DF inputs (Q tensors + overlaps/potentials)")
     df_inputs, df_diag_inputs = build_df_inputs_from_sapt(sapt_df, c_A_ar, c_B_sb)
     log_step("Computing DF CIS blocks")
@@ -540,8 +640,20 @@ def main():
     H_BA = V_BA + VP2_BA
 
     S_AA = 1.0 + timed("S_AA = 1 + <CA|P2|CA>", df_ca_p2_ca, df_diag_inputs)
+    S_BB = 1.0 + timed("S_BB = 1 + <CB|P2|CB>", df_cb_p2_cb, df_diag_inputs)
     V_AA = timed("V_AA = <CA|V|CA>", df_ca_v_ca, df_diag_inputs)
+    V_BB = timed("V_BB = <CB|V|CB>", df_cb_v_cb, df_diag_inputs)
     VP2_AA = timed("VP2_AA = <CA|VP2|CA>", df_ca_v_p2_ca, df_diag_inputs)
+    VP2_BB = timed("VP2_BB = <CB|VP2|CB>", df_cb_v_p2_cb, df_diag_inputs)
+
+    H_AA = V_AA + VP2_AA
+    H_BB = V_BB + VP2_BB
+
+    log_step("Diagonalizing S^2 CIS blocks")
+    _, _, evals_s2, _ = diagonalize_cis_blocks(
+        H_AA, H_AB, H_BA, H_BB, S_AA, S_AB, S_BA, S_BB
+    )
+    split_s2 = evals_s2[1] - evals_s2[0]
 
     if USE_NON_DF and (RUN_V_AA_TEST or RUN_ALL_TERM_TESTS):
         log_step("Building non-DF inputs for term tests")
@@ -582,14 +694,66 @@ def main():
     print("\nDF CIS blocks (heuristic Q mapping):")
     print("-" * 70)
     print(f"  S_AA        = {S_AA:+.10f}")
+    print(f"  S_BB        = {S_BB:+.10f}")
     print(f"  S_AB        = {S_AB:+.10f}")
     print(f"  S_BA        = {S_BA:+.10f}")
     print(f"  V_AA        = {V_AA:+.10f}")
+    print(f"  V_BB        = {V_BB:+.10f}")
     print(f"  VP2_AA      = {VP2_AA:+.10f}")
+    print(f"  VP2_BB      = {VP2_BB:+.10f}")
     print(f"  V_AB        = {V_AB:+.10f}")
     print(f"  V_BA        = {V_BA:+.10f}")
     print(f"  V(1+P2)_AB  = {H_AB:+.10f}")
     print(f"  V(1+P2)_BA  = {H_BA:+.10f}")
+
+    uh = 1e6
+    h_rows = [
+        ["AA", f"{V_AA*uh:+.6f}", f"{VP2_AA*uh:+.6f}", f"{H_AA*uh:+.6f}"],
+        ["BB", f"{V_BB*uh:+.6f}", f"{VP2_BB*uh:+.6f}", f"{H_BB*uh:+.6f}"],
+        ["AB", f"{V_AB*uh:+.6f}", f"{VP2_AB*uh:+.6f}", f"{H_AB*uh:+.6f}"],
+        ["BA", f"{V_BA*uh:+.6f}", f"{VP2_BA*uh:+.6f}", f"{H_BA*uh:+.6f}"],
+    ]
+    print_table(
+        "Hamiltonian Terms (microEh, S^2)",
+        ["Block", "V", "VP2", "H (S^2)"],
+        h_rows,
+    )
+
+    p2_aa = S_AA - 1.0
+    p2_bb = S_BB - 1.0
+    s_rows = [
+        ["AA (S-1)", f"{p2_aa*uh:+.6f}", f"{(S_AA-1.0)*uh:+.6f}"],
+        ["BB (S-1)", f"{p2_bb*uh:+.6f}", f"{(S_BB-1.0)*uh:+.6f}"],
+        ["AB (S)", f"{S_AB*uh:+.6f}", f"{S_AB*uh:+.6f}"],
+        ["BA (S)", f"{S_BA*uh:+.6f}", f"{S_BA*uh:+.6f}"],
+    ]
+    print_table(
+        "Overlap Terms (micro, S^2)",
+        ["Block", "P2", "S (S^2)"],
+        s_rows,
+    )
+
+    e_rows = [
+        ["S^2 only", f"{evals_s2[0]*uh:+.6f}", f"{evals_s2[1]*uh:+.6f}", f"{split_s2*uh:+.6f}"],
+    ]
+    print_table(
+        "Eigenvalues (microEh)",
+        ["Model", "e1", "e2", "Delta (e2-e1)"],
+        e_rows,
+    )
+
+    sm_keys, sm_energies = run_supermolecular_tda(dimer, nstates=2)
+    print("\nSupermolecular TDA excitation energies (dimer):")
+    for k, e in zip(sm_keys, sm_energies):
+        print(f"  {k} = {e:.10f} Eh")
+    if len(sm_energies) >= 2:
+        split_sm = sm_energies[1] - sm_energies[0]
+        delta_split = split_s2 - split_sm
+        print(f"Splitting (root2 - root1) = {split_sm:.10f} Eh ({split_sm*uh:.6f} microEh)")
+        print(f"S^2 split               = {split_s2:.10f} Eh ({split_s2*uh:.6f} microEh)")
+        print(
+            f"S^2 - supermolecular    = {delta_split:+.10f} Eh ({delta_split*uh:+.6f} microEh)"
+        )
     log_step(f"Done in {time.time() - t0:.2f} s")
 
 
