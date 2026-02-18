@@ -20,9 +20,9 @@ V + VP2 + VP4, where VP2 is extracted from `*_v_p2_* - *_v_*`.
 import numpy as np
 import psi4
 
-from helper_SAPT import helper_SAPT, sapt_printer, sapt_timer
-import theory_combined as tc
-from theory_combined import (
+from .helper_SAPT import helper_SAPT, sapt_printer, sapt_timer
+from . import theory_combined as tc
+from .theory_combined import (
     TheoryDiagInputs,
     TheoryInputs,
     compute_ca_p2_cb,
@@ -38,8 +38,8 @@ from theory_combined import (
     compute_cb_v_cb,
     compute_cb_v_p2_cb,
 )
-import theory_combined_P4_adapter as p4_adapter
-from theory_combined_P4_adapter import (
+from . import theory_combined_P4_adapter as p4_adapter
+from .theory_combined_P4_adapter import (
     compute_ca_p4_cb,
     compute_ca_p4_ca,
     compute_ca_v_p4_cb,

@@ -1,6 +1,6 @@
 import time
 
-import theory_combined_P4 as p4
+from . import theory_combined_P4 as p4
 
 TRACE_P4_TERMS = False
 TRACE_P4_MIN_MS = 0.0

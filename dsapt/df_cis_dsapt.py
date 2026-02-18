@@ -12,10 +12,10 @@ import time
 import os
 import shutil
 
-from helper_SAPT import helper_SAPT, sapt_printer, sapt_timer
-from helper_SAPT_DF import helper_SAPT as helper_SAPT_DF
-from df_e1_df import build_df_q_tensors, compute_exch10_abba_df, compute_vp2_linked_df
-from theory_combined_DF import (
+from .helper_SAPT import helper_SAPT, sapt_printer, sapt_timer
+from .helper_SAPT_DF import helper_SAPT as helper_SAPT_DF
+from .df_e1_df import build_df_q_tensors, compute_vp2_linked_df
+from .theory_combined_DF import (
     TheoryInputs as DFTheoryInputs,
     TheoryDiagInputs as DFTheoryDiagInputs,
     compute_ca_p2_cb as df_ca_p2_cb,
@@ -33,7 +33,7 @@ from theory_combined_DF import (
     compute_ca_vp2_only_cb as df_ca_vp2_only_cb,
     compute_cb_vp2_only_ca as df_cb_vp2_only_ca,
 )
-from theory_combined import (
+from .theory_combined import (
     TheoryInputs as NDFTheoryInputs,
     TheoryDiagInputs as NDFTheoryDiagInputs,
     compute_ca_p2_ca as ndf_ca_p2_ca,
@@ -47,9 +47,9 @@ from theory_combined import (
     compute_cb_v_p2_ca as ndf_cb_v_p2_ca,
 )
 
-import theory_combined_DF as tdf
-import theory_combined as tndf
-import df_e1_df as dfe
+from . import theory_combined_DF as tdf
+from . import theory_combined as tndf
+from . import df_e1_df as dfe
 
 tdf.USE_OPTEINSUM = True
 dfe.USE_OPTEINSUM = True
@@ -597,14 +597,12 @@ def main():
 
     # Optional DF diagnostics (not a full Exch10 replacement).
     log_step("Building DF tensors for diagnostics")
-    q = build_df_q_tensors(sapt_df, keys={"Qab", "Qba", "Qaa", "Qbs", "Qra", "Qar"})
+    q = build_df_q_tensors(sapt_df, keys={"Qaa", "Qbs", "Qra", "Qar"})
     log_step("Computing DF diagnostics")
-    exch10_abba_df = compute_exch10_abba_df(sapt_df, q)
     vp2_linked_df = compute_vp2_linked_df(sapt_df, q)
     log_step("DF diagnostics computed")
     print("\nDF diagnostics")
     print("-" * 70)
-    print(f"Exch10_abba_df = {exch10_abba_df:+.10f} Eh")
     print(f"VP2_linked_df  = {vp2_linked_df:+.10f} Eh")
 
     # Step 2 (optional): DF CIS matrix elements (heuristic Q mapping).
