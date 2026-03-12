@@ -107,6 +107,10 @@ def _config_from_xyz_args(args: argparse.Namespace) -> dict:
         config["global_reference"] = args.global_reference
     if args.log_root is not None:
         config["log_root"] = args.log_root
+    if args.use_non_df is not None:
+        config["use_non_df"] = args.use_non_df
+    if args.trace_contractions is not None:
+        config["trace_contractions"] = args.trace_contractions
     return config
 
 
@@ -334,6 +338,20 @@ def main():
     parser.add_argument(
         "--log-root",
         help="Root directory for dated run logs. Default: ./runs",
+    )
+    parser.add_argument(
+        "--use-non-df",
+        dest="use_non_df",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable the non-DF helper and term-comparison path.",
+    )
+    parser.add_argument(
+        "--trace-contractions",
+        dest="trace_contractions",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable traced tensor contraction logging.",
     )
     parser.add_argument("--scratch-dir", help="Psi4 scratch directory.")
     parser.add_argument("--psi-output-file", help="Psi4 output file path.")

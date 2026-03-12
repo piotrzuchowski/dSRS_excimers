@@ -105,3 +105,21 @@ Notes:
 - Each run now creates a dated directory under `./runs/YYYY-MM-DD/run_HHMMSS/` by default.
 - That directory contains `run.log`, `psi4_output.dat`, `input_config.json`, and the run scratch directory.
 - Use `--log-root PATH` to place dated run directories somewhere else.
+
+## HCHO Dimer Scan
+
+The repository also includes an HCHO dimer scan input set in [hcho_dimer](/Users/piotrzuchowski/develop/D-SAPT/hcho_dimer) and a batch runner:
+
+```bash
+DSAPT_PYTHON=/path/to/python DSAPT_NTHREADS=8 python run_hcho_dimer_batch.py
+```
+
+The batch script:
+
+- runs every `hcho_dimer/*.xyz` geometry
+- uses fragment split `4 + 4`
+- assumes bohr units
+- uses `aug-cc-pVTZ` with `aug-cc-pVTZ-RI`
+- forces the DF path with global SCF type `df`
+- writes per-run logs under `runs/hcho_dimer_aug-cc-pvtz_df/`
+- writes summary tables to `hcho_dimer_aug-cc-pvtz_df_results.csv` and `hcho_dimer_aug-cc-pvtz_df_results.md`

@@ -8,3 +8,8 @@ __pycache__/
 psi*.clean
 output.dat
 .~lock.*#
+dsapt.egg-info/
+psi4_scratch/
+runs/
+.codex_tmp/
+timer.dat
