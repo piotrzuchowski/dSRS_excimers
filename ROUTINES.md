@@ -9,9 +9,13 @@
 `dsapt/run_cis_saptdf.py`:
 - `_load_json`: load and validate JSON input object.
 - `_require`: fetch required key with clear error if missing.
+- `_read_xyz_atoms`: parse a simple XYZ file into atom records.
+- `_config_from_xyz_args`: build the runtime config directly from XYZ CLI arguments.
+- `_prepare_run_logging`: create a dated run directory and persist the resolved config.
+- `_tee_console`: mirror console output into the per-run log file.
 - `_geometry_block`: normalize geometry text (`units`, optional `symmetry c1`).
 - `_configure_and_run`: apply JSON config to `df_cis_dsapt` globals and launch run.
-- `main`: CLI parser (`run_cis_saptdf.py input.json`).
+- `main`: CLI parser for either `run_cis_saptdf.py input.json` or direct XYZ mode.
 
 `dsapt/df_cis_dsapt.py`:
 - `setup_psi4`: global Psi4 setup (memory/threads/options/scratch).

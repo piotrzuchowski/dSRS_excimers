@@ -9,9 +9,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import datetime as dt
+import importlib
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 
@@ -29,6 +33,140 @@ def _require(data: dict, key: str):
     return data[key]
 
 
+def _read_xyz_atoms(path: Path) -> list[tuple[str, str, str, str]]:
+    with path.open("r", encoding="utf-8") as f:
+        lines = [line.rstrip() for line in f]
+
+    if len(lines) < 2:
+        raise ValueError(f"XYZ file is too short: {path}")
+
+    try:
+        natoms = int(lines[0].strip())
+    except ValueError as exc:
+        raise ValueError(f"First line of XYZ file must be atom count: {path}") from exc
+
+    atom_lines = [line for line in lines[2:] if line.strip()]
+    if len(atom_lines) != natoms:
+        raise ValueError(
+            f"XYZ atom count mismatch in {path}: header says {natoms}, found {len(atom_lines)} atom lines."
+        )
+
+    atoms: list[tuple[str, str, str, str]] = []
+    for idx, line in enumerate(atom_lines, start=1):
+        fields = line.split()
+        if len(fields) < 4:
+            raise ValueError(f"Invalid XYZ atom line {idx} in {path}: '{line}'")
+        atoms.append((fields[0], fields[1], fields[2], fields[3]))
+    return atoms
+
+
+def _config_from_xyz_args(args: argparse.Namespace) -> dict:
+    xyz_path = Path(args.xyz_file).expanduser().resolve()
+    if not xyz_path.exists():
+        raise FileNotFoundError(f"XYZ file not found: {xyz_path}")
+
+    atoms = _read_xyz_atoms(xyz_path)
+    natoms = len(atoms)
+    atoms_a = args.atoms_a
+    atoms_b = args.atoms_b if args.atoms_b is not None else natoms - atoms_a
+
+    if atoms_a <= 0 or atoms_b <= 0:
+        raise ValueError("Fragment atom counts must both be positive.")
+    if atoms_a + atoms_b != natoms:
+        raise ValueError(
+            f"Fragment atom counts do not match XYZ atom count: atoms_a + atoms_b = {atoms_a + atoms_b}, XYZ has {natoms} atoms."
+        )
+
+    frag_a = atoms[:atoms_a]
+    frag_b = atoms[atoms_a:]
+    geom_lines = [f"{sym}  {x}  {y}  {z}" for sym, x, y, z in frag_a]
+    geom_lines.append("--")
+    geom_lines.extend(f"{sym}  {x}  {y}  {z}" for sym, x, y, z in frag_b)
+    geom_lines.append("symmetry c1")
+
+    config = {
+        "geometry": "\n".join(geom_lines),
+        "units": args.units,
+        "basis": args.basis,
+        "ri_basis": args.ri_basis,
+        "memory": args.memory,
+        "nthreads": args.nthreads,
+        "td_reference": args.td_reference,
+        "td_functional": args.td_functional,
+        "td_scf_type": args.td_scf_type,
+        "td_use_tda": args.td_use_tda,
+        "force_c1": not args.no_force_c1,
+    }
+    if args.scratch_dir is not None:
+        config["scratch_dir"] = args.scratch_dir
+    if args.psi_output_file is not None:
+        config["psi_output_file"] = args.psi_output_file
+    if args.global_scf_type is not None:
+        config["global_scf_type"] = args.global_scf_type
+    if args.global_reference is not None:
+        config["global_reference"] = args.global_reference
+    if args.log_root is not None:
+        config["log_root"] = args.log_root
+    return config
+
+
+def _prepare_run_logging(config: dict) -> tuple[dict, Path]:
+    now = dt.datetime.now()
+    log_root = Path(config.get("log_root", "runs")).expanduser().resolve()
+    day_dir = log_root / now.strftime("%Y-%m-%d")
+    run_dir = day_dir / now.strftime("run_%H%M%S")
+    suffix = 1
+    while run_dir.exists():
+        suffix += 1
+        run_dir = day_dir / f"{now.strftime('run_%H%M%S')}_{suffix:02d}"
+    run_dir.mkdir(parents=True, exist_ok=False)
+
+    config = dict(config)
+    config.setdefault("psi_output_file", str(run_dir / "psi4_output.dat"))
+    config.setdefault("scratch_dir", str(run_dir / "scratch"))
+    config["run_dir"] = str(run_dir)
+    config["console_log_file"] = str(run_dir / "run.log")
+
+    with (run_dir / "input_config.json").open("w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2)
+        f.write("\n")
+
+    return config, run_dir
+
+
+class _TeeStream:
+    def __init__(self, *streams):
+        self._streams = streams
+
+    def write(self, data):
+        for stream in self._streams:
+            stream.write(data)
+        return len(data)
+
+    def flush(self):
+        for stream in self._streams:
+            stream.flush()
+
+    def isatty(self):
+        return any(getattr(stream, "isatty", lambda: False)() for stream in self._streams)
+
+
+@contextlib.contextmanager
+def _tee_console(log_path: Path):
+    with log_path.open("a", encoding="utf-8") as log_file:
+        old_stdout = sys.stdout
+        old_stderr = sys.stderr
+        sys.stdout = _TeeStream(old_stdout, log_file)
+        sys.stderr = _TeeStream(old_stderr, log_file)
+        try:
+            yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            sys.stdout = old_stdout
+            sys.stderr = old_stderr
+
+
 def _geometry_block(geometry: str, units: str, enforce_c1: bool) -> str:
     text = geometry.strip() + "\n"
     if not re.search(r"^\s*units\s+\w+", text, flags=re.IGNORECASE | re.MULTILINE):
@@ -41,7 +179,15 @@ def _geometry_block(geometry: str, units: str, enforce_c1: bool) -> str:
 
 
 def _configure_and_run(config: dict):
-    from . import df_cis_dsapt as app
+    if __package__:
+        from . import df_cis_dsapt as app
+    else:
+        repo_root = str(Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        app = importlib.import_module("dsapt.df_cis_dsapt")
+
+    config, run_dir = _prepare_run_logging(config)
 
     geometry = str(_require(config, "geometry"))
     units = str(config.get("units", "angstrom"))
@@ -140,21 +286,86 @@ def _configure_and_run(config: dict):
 
         app.check_disk_budget = check_disk_budget_override
 
-    app.main()
+    with _tee_console(Path(config["console_log_file"])):
+        print(f"[run_cis_saptdf] Run directory: {run_dir}", flush=True)
+        print(f"[run_cis_saptdf] Psi4 output: {config['psi_output_file']}", flush=True)
+        app.main()
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run df_cis_dsapt with JSON input (geometry, units, basis, ri_basis)."
+        description="Run df_cis_dsapt from JSON input or directly from an XYZ dimer file."
     )
-    parser.add_argument("input_file", help="Path to JSON input file.")
+    parser.add_argument(
+        "input_file",
+        nargs="?",
+        help="Path to JSON input file.",
+    )
+    parser.add_argument(
+        "--xyz",
+        dest="xyz_file",
+        help="Path to an XYZ file with fragment A atoms first, then fragment B atoms.",
+    )
+    parser.add_argument(
+        "--atoms-a",
+        type=int,
+        help="Number of atoms belonging to fragment A in the XYZ file.",
+    )
+    parser.add_argument(
+        "--atoms-b",
+        type=int,
+        help="Number of atoms belonging to fragment B in the XYZ file. Defaults to remaining atoms.",
+    )
+    parser.add_argument("--basis", help="Primary orbital basis for XYZ mode.")
+    parser.add_argument("--ri-basis", help="RI/DF basis for XYZ mode.")
+    parser.add_argument("--units", default="angstrom", help="Geometry units for XYZ mode.")
+    parser.add_argument("--memory", default="20 GB", help="Psi4 memory setting.")
+    parser.add_argument("--nthreads", type=int, default=8, help="Number of Psi4 threads.")
+    parser.add_argument("--td-reference", default="rks", help="TD reference for monomer calculations.")
+    parser.add_argument("--td-functional", default="wb97x", help="TD functional for monomer calculations.")
+    parser.add_argument("--td-scf-type", default="df", help="SCF type for monomer TD calculations.")
+    parser.add_argument(
+        "--td-use-tda",
+        dest="td_use_tda",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable or disable TDA for monomer excited-state calculations.",
+    )
+    parser.add_argument(
+        "--log-root",
+        help="Root directory for dated run logs. Default: ./runs",
+    )
+    parser.add_argument("--scratch-dir", help="Psi4 scratch directory.")
+    parser.add_argument("--psi-output-file", help="Psi4 output file path.")
+    parser.add_argument("--global-scf-type", help="Global Psi4 SCF type override.")
+    parser.add_argument("--global-reference", help="Global Psi4 reference override.")
+    parser.add_argument(
+        "--no-force-c1",
+        action="store_true",
+        help="Do not force symmetry c1 if the input geometry omits symmetry.",
+    )
     args = parser.parse_args()
 
-    input_path = Path(args.input_file).expanduser().resolve()
-    if not input_path.exists():
-        raise FileNotFoundError(f"Input file not found: {input_path}")
+    if bool(args.input_file) == bool(args.xyz_file):
+        parser.error("Provide exactly one input source: positional JSON input_file or --xyz.")
 
-    config = _load_json(input_path)
+    if args.xyz_file:
+        missing = []
+        if args.atoms_a is None:
+            missing.append("--atoms-a")
+        if args.basis is None:
+            missing.append("--basis")
+        if args.ri_basis is None:
+            missing.append("--ri-basis")
+        if missing:
+            parser.error(f"XYZ mode requires: {', '.join(missing)}")
+        config = _config_from_xyz_args(args)
+    else:
+        input_path = Path(args.input_file).expanduser().resolve()
+        if not input_path.exists():
+            raise FileNotFoundError(f"Input file not found: {input_path}")
+        config = _load_json(input_path)
+
     _configure_and_run(config)
 
 

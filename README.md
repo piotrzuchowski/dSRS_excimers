@@ -82,3 +82,26 @@ Example:
   "ri_basis": "aug-cc-pVTZ-RI"
 }
 ```
+
+## Direct XYZ Input
+
+You can also skip JSON and run directly from an XYZ file, provided the atoms are ordered as:
+
+1. fragment A atoms first
+2. fragment B atoms second
+
+Example for the water dimer (`3` atoms in fragment A, `3` in fragment B):
+
+```bash
+run_cis_saptdf --xyz H2O-excimer/H2O_H2O_0.xyz --atoms-a 3 --basis aug-cc-pVDZ --ri-basis aug-cc-pVTZ-RI --units bohr
+```
+
+Notes:
+
+- `--atoms-a` is required in XYZ mode.
+- `--atoms-b` is optional; if omitted, it is inferred from the remaining atoms.
+- The driver inserts the Psi4 fragment separator `--` automatically.
+- `symmetry c1` is enforced by default, matching the current JSON workflow.
+- Each run now creates a dated directory under `./runs/YYYY-MM-DD/run_HHMMSS/` by default.
+- That directory contains `run.log`, `psi4_output.dat`, `input_config.json`, and the run scratch directory.
+- Use `--log-root PATH` to place dated run directories somewhere else.
