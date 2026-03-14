@@ -111,6 +111,8 @@ def _config_from_xyz_args(args: argparse.Namespace) -> dict:
         config["use_non_df"] = args.use_non_df
     if args.trace_contractions is not None:
         config["trace_contractions"] = args.trace_contractions
+    if args.block_model is not None:
+        config["block_model"] = args.block_model
     return config
 
 
@@ -214,6 +216,8 @@ def _configure_and_run(config: dict):
 
     if "use_non_df" in config:
         app.USE_NON_DF = bool(config["use_non_df"])
+    if "block_model" in config and hasattr(app, "BLOCK_MODEL"):
+        app.BLOCK_MODEL = str(config["block_model"]).strip().lower()
 
     if "trace_contractions" in config:
         app.TRACE_CONTRACTIONS = bool(config["trace_contractions"])
@@ -352,6 +356,11 @@ def main():
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable or disable traced tensor contraction logging.",
+    )
+    parser.add_argument(
+        "--block-model",
+        choices=["s2", "no-p2"],
+        help="2x2 model for diagonalization: full S^2 blocks or a no-P2 model with S=I and H=V.",
     )
     parser.add_argument("--scratch-dir", help="Psi4 scratch directory.")
     parser.add_argument("--psi-output-file", help="Psi4 output file path.")

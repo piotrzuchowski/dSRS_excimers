@@ -75,6 +75,7 @@ BASIS_PRIMARY = "aug-cc-pVDZ"
 BASIS_DF = "aug-cc-pVTZ-RI"
 SCRATCH_DIR = os.environ.get("PSI_SCRATCH", os.path.join(os.getcwd(), "psi4_scratch"))
 DF_INTS_IO = None  # set to "MEMORY" to force in-core if you have enough RAM
+BLOCK_MODEL = "s2"
 
 WATER_DIMER_GEOM = """
 O   -0.066999140   0.000000000   1.494354740
@@ -512,6 +513,48 @@ def diagonalize_cis_blocks(H_AA, H_AB, H_BA, H_BB, S_AA, S_AB, S_BA, S_BB):
     return h_mat, s_mat, evals, evecs
 
 
+def lowdin_population_rows(model, s_mat, evecs):
+    ew, u = np.linalg.eigh(s_mat)
+    ew = np.clip(ew, 0.0, None)
+    s_half = (u * np.sqrt(ew)) @ u.T
+    rows = []
+    for idx in range(evecs.shape[1]):
+        x = evecs[:, idx].real
+        x_tilde = s_half @ x
+        weights = np.abs(x_tilde) ** 2
+        norm = weights.sum()
+        if norm > 0.0:
+            weights = weights / norm
+        rows.append(
+            [
+                model,
+                f"state {idx + 1}",
+                f"{x[0]:+.6f}",
+                f"{x[1]:+.6f}",
+                f"{x_tilde[0]:+.6f}",
+                f"{x_tilde[1]:+.6f}",
+                f"{weights[0]:.6f}",
+                f"{weights[1]:.6f}",
+            ]
+        )
+    return rows
+
+
+def assemble_block_matrices(V_AA, V_AB, V_BA, V_BB, VP2_AA, VP2_AB, VP2_BA, VP2_BB, S_AA, S_AB, S_BA, S_BB):
+    model = BLOCK_MODEL.strip().lower()
+    if model == "s2":
+        h_blocks = (V_AA + VP2_AA, V_AB + VP2_AB, V_BA + VP2_BA, V_BB + VP2_BB)
+        s_blocks = (S_AA, S_AB, S_BA, S_BB)
+        label = "S^2 only"
+    elif model == "no-p2":
+        h_blocks = (V_AA, V_AB, V_BA, V_BB)
+        s_blocks = (1.0, 0.0, 0.0, 1.0)
+        label = "No P2"
+    else:
+        raise ValueError(f"Unsupported BLOCK_MODEL '{BLOCK_MODEL}'.")
+    return label, h_blocks, s_blocks
+
+
 def print_table(title, headers, rows):
     str_rows = [[str(cell) for cell in row] for row in rows]
     widths = [len(h) for h in headers]
@@ -643,13 +686,18 @@ def main():
     V_BB = timed("V_BB = <CB|V|CB>", df_cb_v_cb, df_diag_inputs)
     VP2_AA = timed("VP2_AA = <CA|VP2|CA>", df_ca_v_p2_ca, df_diag_inputs)
     VP2_BB = timed("VP2_BB = <CB|VP2|CB>", df_cb_v_p2_cb, df_diag_inputs)
-
     H_AA = V_AA + VP2_AA
     H_BB = V_BB + VP2_BB
 
-    log_step("Diagonalizing S^2 CIS blocks")
-    _, _, evals_s2, _ = diagonalize_cis_blocks(
-        H_AA, H_AB, H_BA, H_BB, S_AA, S_AB, S_BA, S_BB
+    model_label, h_blocks, s_blocks = assemble_block_matrices(
+        V_AA, V_AB, V_BA, V_BB, VP2_AA, VP2_AB, VP2_BA, VP2_BB, S_AA, S_AB, S_BA, S_BB
+    )
+    H_AA_model, H_AB_model, H_BA_model, H_BB_model = h_blocks
+    S_AA_model, S_AB_model, S_BA_model, S_BB_model = s_blocks
+
+    log_step(f"Diagonalizing {model_label} CIS blocks")
+    _, s_mat_s2, evals_s2, evecs_s2 = diagonalize_cis_blocks(
+        H_AA_model, H_AB_model, H_BA_model, H_BB_model, S_AA_model, S_AB_model, S_BA_model, S_BB_model
     )
     split_s2 = evals_s2[1] - evals_s2[0]
 
@@ -703,6 +751,7 @@ def main():
     print(f"  V_BA        = {V_BA:+.10f}")
     print(f"  V(1+P2)_AB  = {H_AB:+.10f}")
     print(f"  V(1+P2)_BA  = {H_BA:+.10f}")
+    print(f"  Block model = {model_label}")
 
     uh = 1e6
     h_rows = [
@@ -732,12 +781,19 @@ def main():
     )
 
     e_rows = [
-        ["S^2 only", f"{evals_s2[0]*uh:+.6f}", f"{evals_s2[1]*uh:+.6f}", f"{split_s2*uh:+.6f}"],
+        [model_label, f"{evals_s2[0]*uh:+.6f}", f"{evals_s2[1]*uh:+.6f}", f"{split_s2*uh:+.6f}"],
     ]
     print_table(
         "Eigenvalues (microEh)",
         ["Model", "e1", "e2", "Delta (e2-e1)"],
         e_rows,
+    )
+
+    pop_rows = lowdin_population_rows(model_label, s_mat_s2, evecs_s2)
+    print_table(
+        "State Decomposition In Orthonormal Diabatic Basis",
+        ["Model", "State", "x_A", "x_B", "x~_A", "x~_B", "w_A", "w_B"],
+        pop_rows,
     )
 
     sm_keys, sm_energies = run_supermolecular_tda(dimer, nstates=2)
@@ -748,9 +804,9 @@ def main():
         split_sm = sm_energies[1] - sm_energies[0]
         delta_split = split_s2 - split_sm
         print(f"Splitting (root2 - root1) = {split_sm:.10f} Eh ({split_sm*uh:.6f} microEh)")
-        print(f"S^2 split               = {split_s2:.10f} Eh ({split_s2*uh:.6f} microEh)")
+        print(f"{model_label} split            = {split_s2:.10f} Eh ({split_s2*uh:.6f} microEh)")
         print(
-            f"S^2 - supermolecular    = {delta_split:+.10f} Eh ({delta_split*uh:+.6f} microEh)"
+            f"{model_label} - supermolecular = {delta_split:+.10f} Eh ({delta_split*uh:+.6f} microEh)"
         )
     log_step(f"Done in {time.time() - t0:.2f} s")
 

@@ -408,6 +408,33 @@ def diagonalize_cis_blocks(H_AA, H_AB, H_BA, H_BB, S_AA, S_AB, S_BA, S_BB):
     return h_mat, s_mat, evals, evecs
 
 
+def lowdin_population_rows(model, s_mat, evecs):
+    ew, u = np.linalg.eigh(s_mat)
+    ew = np.clip(ew, 0.0, None)
+    s_half = (u * np.sqrt(ew)) @ u.T
+    rows = []
+    for idx in range(evecs.shape[1]):
+        x = evecs[:, idx].real
+        x_tilde = s_half @ x
+        weights = np.abs(x_tilde) ** 2
+        norm = weights.sum()
+        if norm > 0.0:
+            weights = weights / norm
+        rows.append(
+            [
+                model,
+                f"state {idx + 1}",
+                f"{x[0]:+.6f}",
+                f"{x[1]:+.6f}",
+                f"{x_tilde[0]:+.6f}",
+                f"{x_tilde[1]:+.6f}",
+                f"{weights[0]:.6f}",
+                f"{weights[1]:.6f}",
+            ]
+        )
+    return rows
+
+
 def print_table(title, headers, rows):
     str_rows = [[str(cell) for cell in row] for row in rows]
     widths = [len(h) for h in headers]
@@ -555,7 +582,7 @@ def main():
     H2_AB = V_AB + VP2_AB
     H2_BA = V_BA + VP2_BA
 
-    _, _, evals_s2, _ = diagonalize_cis_blocks(
+    _, s_mat_s2, evals_s2, evecs_s2 = diagonalize_cis_blocks(
         H2_AA, H2_AB, H2_BA, H2_BB, S2_AA, S2_AB, S2_BA, S2_BB
     )
 
@@ -569,7 +596,7 @@ def main():
     H4_AB = H2_AB + VP4_AB
     H4_BA = H2_BA + VP4_BA
 
-    _, _, evals_s4, _ = diagonalize_cis_blocks(
+    _, s_mat_s4, evals_s4, evecs_s4 = diagonalize_cis_blocks(
         H4_AA, H4_AB, H4_BA, H4_BB, S4_AA, S4_AB, S4_BA, S4_BB
     )
 
@@ -610,6 +637,15 @@ def main():
         "Eigenvalues (microEh)",
         ["Model", "e1", "e2", "Delta (e2-e1)"],
         e_rows,
+    )
+
+    pop_rows = []
+    pop_rows.extend(lowdin_population_rows("S^2 only", s_mat_s2, evecs_s2))
+    pop_rows.extend(lowdin_population_rows("S^4 added", s_mat_s4, evecs_s4))
+    print_table(
+        "State Decomposition In Orthonormal Diabatic Basis",
+        ["Model", "State", "x_A", "x_B", "x~_A", "x~_B", "w_A", "w_B"],
+        pop_rows,
     )
 
     print(f"\nEigenvalue splitting change S^4 - S^2: {(split_s4 - split_s2)*uh:+.6f} microEh")
